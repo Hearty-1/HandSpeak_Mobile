@@ -1,9 +1,11 @@
 import 'dart:convert';
 import 'dart:math' as math;
 import 'package:flutter/material.dart';
-import 'package:flutter/services.dart' show rootBundle;
+import 'package:flutter/services.dart'; 
 import 'package:camera/camera.dart';
-import 'package:hand_landmarker/hand_landmarker.dart'; // Native MediaPipe Task bridge for Flutter
+import 'package:hand_landmarker/hand_landmarker.dart';
+import 'package:cloud_firestore/cloud_firestore.dart';
+import 'package:firebase_auth/firebase_auth.dart';
 
 class PracticeInterface extends StatefulWidget {
   const PracticeInterface({super.key});
@@ -18,19 +20,23 @@ class _PracticeInterfaceState extends State<PracticeInterface> {
   
   bool _isInitialized = false;
   bool _isDetecting = false;
+  bool _isSuccessAchieved = false;
 
-  // --- GAME SYSTEM CONTROL METRICS ---
+  // --- CONTINUOUS GAME SYSTEM ---
   final String _alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
   int _currentIdx = 0;
-  
-  Map<String, List<dynamic>> _gestureLibrary = {};
+  String get targetLetter => _alphabet[_currentIdx];
+
+  List<dynamic>? _template;
   double _currentScore = 0.0;
   double _holdProgress = 0.0;
   DateTime? _startHoldTime;
 
-  // Configuration Constants matched with your Python script
-  final double successThreshold = 78.0;
-  final double holdDurationSeconds = 2.0;
+  final double successThreshold = 70.0; 
+  final double holdDurationSeconds = 1.0;
+  
+  // --- XP SETTINGS ---
+  final int xpReward = 10; // Lower than tutorial because you can do many in a row!
 
   @override
   void initState() {
@@ -40,17 +46,17 @@ class _PracticeInterfaceState extends State<PracticeInterface> {
 
   Future<void> _initializePipeline() async {
     try {
-      // 1. Load your asset-based gesture reference profiles
-      await _loadGestureLibrary();
+      // 1. Load the first letter's gesture template
+      await _loadGestureLibrary(targetLetter);
 
-      // 2. Initialize the Local MediaPipe Task Engine (No modelPath param used here)
+      // 2. Initialize ML Plugin exactly like tutorial_practice.dart
       _landmarkerPlugin = HandLandmarkerPlugin.create(
         numHands: 2,
         minHandDetectionConfidence: 0.5,
-        delegate: HandLandmarkerDelegate.gpu, // Force GPU processing for real-time tracking
+        delegate: HandLandmarkerDelegate.gpu, 
       );
 
-      // 3. Set up your front camera stream
+      // 3. Initialize Camera
       final cameras = await availableCameras();
       if (cameras.isEmpty) return;
 
@@ -61,13 +67,11 @@ class _PracticeInterfaceState extends State<PracticeInterface> {
 
       _controller = CameraController(
         frontCamera, 
-        ResolutionPreset.low, // Lower resolution optimizes inference execution speeds
+        ResolutionPreset.medium, 
         enableAudio: false,
       );
 
       await _controller!.initialize();
-      
-      // Begin on-device frame analysis callback loop
       await _controller!.startImageStream(_processCameraFrame);
 
       if (mounted) {
@@ -80,60 +84,48 @@ class _PracticeInterfaceState extends State<PracticeInterface> {
     }
   }
 
-  Future<void> _loadGestureLibrary() async {
-    for (int i = 0; i < _alphabet.length; i++) {
-      String letter = _alphabet[i];
-      try {
-        String jsonString = await rootBundle.loadString('assets/alphabet/$letter.json');
-        _gestureLibrary[letter] = jsonDecode(jsonString);
-      } catch (e) {
-        debugPrint("Could not find gesture resource profile for: $letter");
-      }
+  // Dynamically load the JSON for whichever letter we are currently on
+  Future<void> _loadGestureLibrary(String letter) async {
+    try {
+      String jsonString = await rootBundle.loadString('assets/alphabet/$letter.json');
+      setState(() {
+        _template = jsonDecode(jsonString);
+      });
+    } catch (e) {
+      debugPrint("Could not find gesture resource profile for: $letter");
     }
   }
 
-void _processCameraFrame(CameraImage image) {
-    if (_isDetecting || !_isInitialized || _landmarkerPlugin == null) return;
+  void _processCameraFrame(CameraImage image) {
+    if (_isDetecting || !_isInitialized || _landmarkerPlugin == null || _isSuccessAchieved || _template == null) return;
     _isDetecting = true;
 
     try {
-      // Let the native sensor orientation find the hand first
       int sensorOrientation = _controller!.description.sensorOrientation;
       final List<Hand> detectedHands = _landmarkerPlugin!.detect(image, sensorOrientation);
 
       if (detectedHands.isNotEmpty) {
-        final String targetLetter = _alphabet[_currentIdx];
+        double highestScoreAcrossAllHands = 0.0;
 
-        if (_gestureLibrary.containsKey(targetLetter)) {
-          double highestScoreAcrossAllHands = 0.0;
-          int bestHandIdx = 0;
-
-          for (int handIdx = 0; handIdx < detectedHands.length; handIdx++) {
-            final double score = _calculateScore(
-              detectedHands[handIdx].landmarks, 
-              _gestureLibrary[targetLetter]!,
-            );
-            if (score > highestScoreAcrossAllHands) {
-              highestScoreAcrossAllHands = score;
-              bestHandIdx = handIdx;
-            }
+        for (int handIdx = 0; handIdx < detectedHands.length; handIdx++) {
+          final double score = _calculateScore(
+            detectedHands[handIdx].landmarks, 
+            _template!,
+          );
+          if (score > highestScoreAcrossAllHands) {
+            highestScoreAcrossAllHands = score;
           }
-          
-          // Debug logging to understand scores
-          if (highestScoreAcrossAllHands > 5) {
-            final wrist = detectedHands[bestHandIdx].landmarks[0];
-            debugPrint('Letter: $targetLetter | Score: ${highestScoreAcrossAllHands.toStringAsFixed(1)}% | '
-              'Wrist: (${wrist.x.toStringAsFixed(2)}, ${wrist.y.toStringAsFixed(2)})');
-          }
-          
-          _updateGameLogic(highestScoreAcrossAllHands);
         }
+        
+        _updateGameLogic(highestScoreAcrossAllHands);
       } else {
-        setState(() {
-          _currentScore = 0.0;
-          _holdProgress = 0.0;
-          _startHoldTime = null;
-        });
+        if (mounted) {
+          setState(() {
+            _currentScore = 0.0;
+            _holdProgress = 0.0;
+            _startHoldTime = null;
+          });
+        }
       }
     } catch (e) {
       debugPrint("Inference Error: $e");
@@ -142,86 +134,77 @@ void _processCameraFrame(CameraImage image) {
     }
   }
 
-double _calculateScore(List<Landmark> liveLms, List<dynamic> template) {
-  if (liveLms.isEmpty || template.length < 21 || liveLms.length < 21) return 0.0;
+  double _calculateScore(List<Landmark> liveLms, List<dynamic> template) {
+    if (liveLms.isEmpty || template.length < 21 || liveLms.length < 21) return 0.0;
 
-  final Landmark wrist = liveLms[0];
-  final Landmark mBase = liveLms[9]; // Middle finger MCP joint
-  
-  // Compute the hand scale (distance from wrist to middle finger base)
-  double dist = math.sqrt(
-    math.pow(wrist.x - mBase.x, 2) + 
-    math.pow(wrist.y - mBase.y, 2) + 
-    math.pow(wrist.z - mBase.z, 2)
-  );
-  
-  if (dist == 0) dist = 1.0;
-  
-  double bestScore = 0.0;
-
-  // All 8 transformation combinations: 4 rotations x 2 X-flips
-  final orientationMatrices = [
-    [1.0, 0.0, 0.0, 1.0, 1.0],     // 0 Degrees
-    [0.0, -1.0, 1.0, 0.0, 1.0],    // 90 Degrees CCW
-    [-1.0, 0.0, 0.0, -1.0, 1.0],   // 180 Degrees
-    [0.0, 1.0, -1.0, 0.0, 1.0],    // 270 Degrees CW
-    [1.0, 0.0, 0.0, 1.0, -1.0],    // 0 Degrees + X flip
-    [0.0, -1.0, 1.0, 0.0, -1.0],   // 90 Degrees CCW + X flip
-    [-1.0, 0.0, 0.0, -1.0, -1.0],  // 180 Degrees + X flip
-    [0.0, 1.0, -1.0, 0.0, -1.0],   // 270 Degrees CW + X flip
-  ];
-
-  // Try all 8 transformations
-  for (var matrix in orientationMatrices) {
-    double xx = matrix[0];
-    double xy = matrix[1];
-    double yx = matrix[2];
-    double yy = matrix[3];
-    double flipX = matrix[4];
-
-    double totalDifference = 0.0;
-
-    for (int i = 0; i < 21; i++) {
-      // Get live landmark relative to wrist, scale normalized
-      double dx = (liveLms[i].x - wrist.x) / dist;
-      double dy = (liveLms[i].y - wrist.y) / dist;
-      double dz = (liveLms[i].z - wrist.z) / dist;
-
-      // Apply X-flip FIRST
-      dx = dx * flipX;
-
-      // Then apply rotation transformation
-      double rx = dx * xx + dy * xy;
-      double ry = dx * yx + dy * yy;
-
-      // Get template values
-      double tx = template[i]['x'];
-      double ty = template[i]['y'];
-      double tz = template[i]['z'];
-
-      // Calculate 3D Euclidean distance difference
-      double pointDiff = math.sqrt(
-        math.pow(rx - tx, 2) + 
-        math.pow(ry - ty, 2) + 
-        math.pow(dz - tz, 2)
-      );
-      totalDifference += pointDiff;
-    }
-
-    // More lenient scoring formula to reach 80%+
-    // 100 - (meanDiff * 80) instead of * 100
-    double meanDiff = totalDifference / 21.0;
-    double score = (100.0 - (meanDiff * 80.0)).clamp(0.0, 100.0);
+    final Landmark wrist = liveLms[0];
+    final Landmark mBase = liveLms[9]; 
     
-    if (score > bestScore) {
-      bestScore = score;
+    double dist = math.sqrt(
+      math.pow(wrist.x - mBase.x, 2) + 
+      math.pow(wrist.y - mBase.y, 2) + 
+      math.pow(wrist.z - mBase.z, 2)
+    );
+    
+    if (dist == 0) dist = 1.0;
+    
+    double bestScore = 0.0;
+
+    final orientationMatrices = [
+      [1.0, 0.0, 0.0, 1.0, 1.0],
+      [0.0, -1.0, 1.0, 0.0, 1.0],
+      [-1.0, 0.0, 0.0, -1.0, 1.0],
+      [0.0, 1.0, -1.0, 0.0, 1.0],
+      [1.0, 0.0, 0.0, 1.0, -1.0],
+      [0.0, -1.0, 1.0, 0.0, -1.0],
+      [-1.0, 0.0, 0.0, -1.0, -1.0],
+      [0.0, 1.0, -1.0, 0.0, -1.0],
+    ];
+
+    for (var matrix in orientationMatrices) {
+      double xx = matrix[0];
+      double xy = matrix[1];
+      double yx = matrix[2];
+      double yy = matrix[3];
+      double flipX = matrix[4];
+
+      double totalDifference = 0.0;
+
+      for (int i = 0; i < 21; i++) {
+        double dx = (liveLms[i].x - wrist.x) / dist;
+        double dy = (liveLms[i].y - wrist.y) / dist;
+        double dz = (liveLms[i].z - wrist.z) / dist;
+
+        dx = dx * flipX;
+
+        double rx = dx * xx + dy * xy;
+        double ry = dx * yx + dy * yy;
+
+        double tx = template[i]['x'];
+        double ty = template[i]['y'];
+        double tz = template[i]['z'];
+
+        double pointDiff = math.sqrt(
+          math.pow(rx - tx, 2) + 
+          math.pow(ry - ty, 2) + 
+          math.pow(dz - tz, 2)
+        );
+        totalDifference += pointDiff;
+      }
+
+      double meanDiff = totalDifference / 21.0;
+      double score = (100.0 - (meanDiff * 80.0)).clamp(0.0, 100.0);
+      
+      if (score > bestScore) {
+        bestScore = score;
+      }
     }
+
+    return bestScore;
   }
 
-  return bestScore;
-}
-
   void _updateGameLogic(double score) {
+    if (!mounted) return;
     final now = DateTime.now();
 
     setState(() {
@@ -233,7 +216,7 @@ double _calculateScore(List<Landmark> liveLms, List<dynamic> template) {
         _holdProgress = (difference / holdDurationSeconds).clamp(0.0, 1.0);
 
         if (difference >= holdDurationSeconds) {
-          _advanceToNextLetter();
+          _onSuccess();
         }
       } else {
         _startHoldTime = null;
@@ -242,37 +225,54 @@ double _calculateScore(List<Landmark> liveLms, List<dynamic> template) {
     });
   }
 
-  void _advanceToNextLetter() {
+  Future<void> _awardXp() async {
+    try {
+      final user = FirebaseAuth.instance.currentUser;
+      if (user != null) {
+        final docRef = FirebaseFirestore.instance.collection('users').doc(user.uid);
+        await docRef.set({
+          'alphabetXp': FieldValue.increment(xpReward),
+          'xp': FieldValue.increment(xpReward),
+          'dailyXp': FieldValue.increment(xpReward),
+          'weeklyXp': FieldValue.increment(xpReward),
+        }, SetOptions(merge: true));
+      }
+    } catch (e) {
+      debugPrint("Failed to award XP: $e");
+    }
+  }
+
+  // --- CONTINUOUS SUCCESS HANDLER ---
+  void _onSuccess() async {
+    _isSuccessAchieved = true;
     _startHoldTime = null;
     _holdProgress = 0.0;
+    
+    HapticFeedback.heavyImpact(); 
+    await Future.delayed(const Duration(milliseconds: 100));
+    HapticFeedback.heavyImpact(); 
+    
+    await _awardXp();
+    
+    if (!mounted) return;
 
-    if (_currentIdx < _alphabet.length - 1) {
-      _currentIdx++;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(
-          content: Text('Correct! Next letter: ${_alphabet[_currentIdx]}'),
-          backgroundColor: Colors.green,
-          duration: const Duration(seconds: 2),
-        ),
-      );
-    } else {
-      showDialog(
-        context: context,
-        builder: (context) => AlertDialog(
-          title: const Text("Success!"),
-          content: const Text("You have mastered the complete ASL Alphabet list dynamically!"),
-          actions: [
-            TextButton(
-              onPressed: () {
-                Navigator.pop(context);
-                setState(() => _currentIdx = 0);
-              },
-              child: const Text("Reset Challenge"),
-            )
-          ],
-        ),
-      );
-    }
+    // Trigger UI change immediately (Handled in the build method below)
+    setState(() {});
+
+    // Wait 1.5 seconds so the user can see the "Success!" message
+    await Future.delayed(const Duration(milliseconds: 1500));
+
+    if (!mounted) return;
+
+    // Move to the next letter
+    setState(() {
+      _currentIdx = (_currentIdx + 1) % _alphabet.length;
+      _isSuccessAchieved = false;
+      _currentScore = 0.0;
+    });
+
+    // Load the new gesture template for the new letter
+    await _loadGestureLibrary(targetLetter);
   }
 
   @override
@@ -285,136 +285,275 @@ double _calculateScore(List<Landmark> liveLms, List<dynamic> template) {
 
   @override
   Widget build(BuildContext context) {
-    String currentLetter = _alphabet[_currentIdx];
+    String currentLetter = targetLetter.toUpperCase();
     bool isPassing = _currentScore >= successThreshold;
+    final double screenWidth = MediaQuery.of(context).size.width;
 
-    return Column(
-      children: [
-        Container(
-          width: 393,
-          height: 852,
-          clipBehavior: Clip.antiAlias,
-          decoration: const BoxDecoration(color: Color(0xFFFFF9E5)),
-          child: Stack(
-            children: [
-              // --- SYSTEM COMPONENT WATERMARK HEADER BACKGROUNDS ---
-              Positioned(
-                left: 0, top: 0,
-                child: Container(width: 393, height: 59, decoration: const BoxDecoration(color: Colors.black)),
+    return Scaffold(
+      backgroundColor: const Color(0xFFFFF9E5),
+      body: SafeArea(
+        child: Column(
+          children: [
+            // TOP HEADER BAR (Matches Tutorial exactly)
+            Container(
+              padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 12),
+              decoration: const BoxDecoration(
+                color: Color(0xFFFFB800),
+                borderRadius: BorderRadius.vertical(bottom: Radius.circular(24)),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black12,
+                    blurRadius: 8,
+                    offset: Offset(0, 2),
+                  )
+                ],
               ),
-              Positioned(
-                left: 0, top: 59,
-                child: Container(width: 393, height: 50, decoration: const BoxDecoration(color: Color(0xFFFFB800))),
-              ),
-              Positioned(
-                left: 0, top: 109,
-                child: Container(width: 393, height: 50, decoration: const BoxDecoration(color: Color(0xCCF39C12))),
-              ),
-              Positioned(
-                left: 162, top: 116,
-                child: const Text('Practice', style: TextStyle(color: Colors.black, fontSize: 16, fontWeight: FontWeight.w800)),
-              ),
-              
-              // --- MAIN INTERACTIVE DISPLAY TARGET ---
-              Positioned(
-                left: 168, top: 185,
-                child: Text(
-                  '$currentLetter${currentLetter.toLowerCase()}',
-                  style: const TextStyle(color: Colors.black, fontSize: 36, fontWeight: FontWeight.w800),
-                ),
-              ),
-              
-              Positioned(
-                left: 53, top: 220,
-                child: Container(
-                  width: 280, height: 265,
-                  decoration: ShapeDecoration(
-                    image: DecorationImage(
-                      image: AssetImage("assets/pictures/$currentLetter.png"),
-                      fit: BoxFit.cover,
-                    ),
-                    shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(14)),
-                  ),
-                ),
-              ),
-
-              // --- ON-DEVICE LIVE VIEW OVERLAY LAYOUT ---
-              Positioned(
-                left: 39.50, top: 540,
-                child: Column(
-                  children: [
-                    Container(
-                      width: 314, height: 240,
-                      decoration: ShapeDecoration(
-                        color: Colors.white,
-                        shape: RoundedRectangleBorder(
-                          side: BorderSide(
-                            width: 6.0,
-                            color: isPassing ? Colors.green : const Color(0xFFCBD0DC),
-                          ),
-                          borderRadius: BorderRadius.circular(20),
-                        ),
-                      ),
-                      child: ClipRRect(
+              child: Row(
+                children: [
+                  GestureDetector(
+                    onTap: () => Navigator.pop(context),
+                    child: Container(
+                      width: 42, 
+                      height: 42,
+                      decoration: BoxDecoration(
+                        color: Colors.white24, 
                         borderRadius: BorderRadius.circular(14),
-                        child: _isInitialized && _controller != null
-                            ? CameraPreview(_controller!)
-                            : const Center(child: CircularProgressIndicator(color: Colors.amber)),
+                      ),
+                      child: const Icon(Icons.arrow_back, color: Colors.black, size: 22),
+                    ),
+                  ),
+                  const Expanded(
+                    child: Center(
+                      child: Text(
+                        'PRACTICE MODE', 
+                        style: TextStyle(
+                          color: Colors.black, 
+                          fontSize: 16, 
+                          fontWeight: FontWeight.w900,
+                          letterSpacing: 1.2,
+                          fontFamily: 'Inter',
+                        )
+                      ),
+                    ),
+                  ),
+                  const SizedBox(width: 42),
+                ],
+              ),
+            ),
+
+            // DYNAMIC SCROLLABLE BODY
+            Expanded(
+              child: SingleChildScrollView(
+                physics: const BouncingScrollPhysics(),
+                padding: const EdgeInsets.all(20.0),
+                child: Column(
+                  crossAxisAlignment: CrossAxisAlignment.center,
+                  children: [
+                    Text(
+                      '$currentLetter${currentLetter.toLowerCase()}',
+                      style: const TextStyle(
+                        color: Colors.black, 
+                        fontSize: 42, 
+                        fontWeight: FontWeight.w900,
+                        fontFamily: 'Inter',
                       ),
                     ),
                     const SizedBox(height: 12),
-                    
-                    // --- HOLD TIMING FEEDBACK METRIC UI BAR ---
-                    if (_holdProgress > 0.0)
-                      Container(
-                        width: 314, height: 12,
-                        decoration: BoxDecoration(color: Colors.grey[300], borderRadius: BorderRadius.circular(6)),
-                        child: Align(
-                          alignment: Alignment.centerLeft,
-                          child: FractionallySizedBox(
-                            widthFactor: _holdProgress,
-                            child: Container(decoration: BoxDecoration(color: Colors.green, borderRadius: BorderRadius.circular(6))),
+
+                    SizedBox(
+                      width: screenWidth * 0.60, 
+                      child: AspectRatio(
+                        aspectRatio: 1 / 1, 
+                        child: Container(
+                          decoration: BoxDecoration(
+                            borderRadius: BorderRadius.circular(16),
+                            boxShadow: const [
+                              BoxShadow(
+                                color: Colors.black12,
+                                blurRadius: 10,
+                                offset: Offset(0, 4),
+                              )
+                            ],
+                          ),
+                          child: ClipRRect(
+                            borderRadius: BorderRadius.circular(16),
+                            child: Image.asset(
+                              "assets/pictures/$currentLetter.jpg", 
+                              fit: BoxFit.cover,
+                              errorBuilder: (context, error, stackTrace) => Container(
+                                color: Colors.grey.shade300,
+                                child: const Icon(Icons.broken_image, color: Colors.grey, size: 50),
+                              ),
+                            ),
                           ),
                         ),
-                      )
-                    else
-                      Text(
-                        "On-Device Accuracy: ${_currentScore.toStringAsFixed(1)}%",
-                        style: TextStyle(
-                          color: isPassing ? Colors.green : Colors.black54,
-                          fontWeight: FontWeight.bold,
-                          fontSize: 15,
-                        ),
-                      ),
-                      
-                    // --- LIVE PIPELINE DIAGNOSTIC HUD ---
-                    const SizedBox(height: 8),
-                    Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-                      decoration: BoxDecoration(
-                        color: Colors.black.withOpacity(0.05),
-                        borderRadius: BorderRadius.circular(6),
-                      ),
-                      child: Column(
-                        children: [
-                          Text(
-                            "Status: ${_isInitialized ? 'Pipeline Ready' : 'Initializing Engine...'}",
-                            style: TextStyle(fontSize: 11, color: _isInitialized ? Colors.blue : Colors.red, fontWeight: FontWeight.bold),
-                          ),
-                          Text(
-                            "Templates Loaded: ${_gestureLibrary.length} / 26",
-                            style: const TextStyle(fontSize: 10, color: Colors.black45),
-                          ),
-                        ],
                       ),
                     ),
+                    const SizedBox(height: 24),
+
+                    SizedBox(
+                      width: screenWidth * 0.60, 
+                      child: AspectRatio(
+                        aspectRatio: 1 / 1, 
+                        child: Stack(
+                          alignment: Alignment.center,
+                          fit: StackFit.expand,
+                          children: [
+                            Container(
+                              decoration: BoxDecoration(
+                                color: Colors.white,
+                                borderRadius: BorderRadius.circular(20),
+                                border: Border.all(
+                                  width: 5.0,
+                                  color: isPassing ? Colors.green : const Color(0xFFCBD0DC),
+                                ),
+                                boxShadow: const [
+                                  BoxShadow(
+                                    color: Colors.black12,
+                                    blurRadius: 8,
+                                    offset: Offset(0, 4),
+                                  )
+                                ],
+                              ),
+                              child: ClipRRect(
+                                borderRadius: BorderRadius.circular(15),
+                                child: _isInitialized && _controller != null
+                                    ? FittedBox(
+                                        fit: BoxFit.cover,
+                                        child: SizedBox(
+                                          width: _controller!.value.previewSize?.height ?? 1,
+                                          height: _controller!.value.previewSize?.width ?? 1,
+                                          child: CameraPreview(_controller!),
+                                        ),
+                                      )
+                                    : const Center(
+                                        child: CircularProgressIndicator(color: Colors.amber),
+                                      ),
+                              ),
+                            ),
+
+                            if (_isInitialized && !_isSuccessAchieved)
+                              Center(
+                                child: Container(
+                                  width: 110, 
+                                  height: 110,
+                                  decoration: BoxDecoration(
+                                    border: Border.all(
+                                      color: isPassing ? Colors.green.withOpacity(0.8) : Colors.white54,
+                                      width: 3.0,
+                                      style: BorderStyle.solid,
+                                    ),
+                                    borderRadius: BorderRadius.circular(60),
+                                  ),
+                                  child: Center(
+                                    child: Container(
+                                      padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 4),
+                                      decoration: BoxDecoration(
+                                        color: Colors.black54,
+                                        borderRadius: BorderRadius.circular(8),
+                                      ),
+                                      child: Text(
+                                        "Position Hand",
+                                        style: TextStyle(
+                                          color: isPassing ? Colors.greenAccent : Colors.white,
+                                          fontSize: 10,
+                                          fontWeight: FontWeight.bold,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ),
+                              ),
+                          ],
+                        ),
+                      ),
+                    ),
+                    const SizedBox(height: 20),
+
+                    // --- FEEDBACK SECTION ---
+                    if (_isSuccessAchieved) ...[
+                      Column(
+                        children: [
+                          Text(
+                            "Success! +$xpReward XP",
+                            style: const TextStyle(
+                              color: Colors.green,
+                              fontWeight: FontWeight.bold,
+                              fontSize: 20,
+                            ),
+                          ),
+                          const SizedBox(height: 4),
+                          const Text(
+                            "Loading next letter...",
+                            style: TextStyle(
+                              color: Colors.black54,
+                              fontWeight: FontWeight.w600,
+                              fontSize: 14,
+                            ),
+                          ),
+                        ],
+                      )
+                    ] else if (_holdProgress > 0.0) ...[
+                      Column(
+                        children: [
+                          const Text(
+                            "Hold steady...",
+                            style: TextStyle(
+                              color: Colors.green,
+                              fontWeight: FontWeight.bold,
+                              fontSize: 18,
+                            ),
+                          ),
+                          const SizedBox(height: 8),
+                          Container(
+                            width: screenWidth * 0.70, 
+                            height: 16,
+                            decoration: BoxDecoration(
+                              color: Colors.grey[300], 
+                              borderRadius: BorderRadius.circular(8),
+                            ),
+                            child: Align(
+                              alignment: Alignment.centerLeft,
+                              child: FractionallySizedBox(
+                                widthFactor: _holdProgress,
+                                child: Container(
+                                  decoration: BoxDecoration(
+                                    gradient: const LinearGradient(
+                                      colors: [Colors.greenAccent, Colors.green],
+                                    ),
+                                    borderRadius: BorderRadius.circular(8),
+                                  ),
+                                ),
+                              ),
+                            ),
+                          ),
+                        ],
+                      )
+                    ] else ...[
+                      Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 20, vertical: 12),
+                        decoration: BoxDecoration(
+                          color: isPassing ? Colors.green.withOpacity(0.15) : Colors.black.withOpacity(0.04),
+                          borderRadius: BorderRadius.circular(30),
+                        ),
+                        child: Text(
+                          "Score: ${_currentScore.toStringAsFixed(1)}%",
+                          style: TextStyle(
+                            color: isPassing ? Colors.green : Colors.black54,
+                            fontWeight: FontWeight.bold,
+                            fontSize: 16,
+                            fontFamily: 'Inter',
+                          ),
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),
-            ],
-          ),
+            ),
+          ],
         ),
-      ],
+      ),
     );
   }
 }
