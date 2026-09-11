@@ -5,6 +5,7 @@ import 'package:cloud_firestore/cloud_firestore.dart';
 import '/services/progress_service.dart'; 
 import 'phrase_tutorial_interface.dart';
 import '/module/alphabet/difficulty_selection.dart';
+import '/leaderboard/arena.dart';
 class PhraseInterface extends StatelessWidget {
   final int currentXp; 
   final int targetXp; 
@@ -252,14 +253,19 @@ class PhraseInterface extends StatelessWidget {
                               left: 20.75 * scale, top: 392 * scale, 
                               child: GestureDetector(
                                 onTap: () => Navigator.push(context, MaterialPageRoute(builder: (context) => const DifficultySelectionScreen())), 
-                                child: Container(width: 164 * scale, height: 160 * scale, decoration: const BoxDecoration(image: DecorationImage(image: AssetImage("assets/pictures/activity.png"), fit: BoxFit.cover))), 
+                                child: Container(width: 164 * scale, height: 160 * scale, decoration: const BoxDecoration(image: DecorationImage(image: AssetImage("assets/pictures/actt.png"), fit: BoxFit.cover))), 
                               ),
                             ),
                             Positioned(
                               left: 215.75 * scale, top: 392 * scale, 
                               child: GestureDetector(
-                                onTap: () {}, 
-                                child: Container(width: 159 * scale, height: 159 * scale, decoration: const BoxDecoration(image: DecorationImage(image: AssetImage("assets/pictures/challenge.png"), fit: BoxFit.cover))), 
+                                onTap: () => Navigator.push(
+                                  context, 
+                                  MaterialPageRoute(
+                                    builder: (context) => const LeaderboardScreen(initialTab: 'challenges'),
+                                  ),
+                                ),
+                                child: Container(width: 159 * scale, height: 159 * scale, decoration: const BoxDecoration(image: DecorationImage(image: AssetImage("assets/pictures/battle.png"), fit: BoxFit.cover))), 
                               ),
                             ),
 
