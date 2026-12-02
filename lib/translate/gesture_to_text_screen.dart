@@ -350,7 +350,11 @@ class _GestureToTextScreenState extends State<GestureToTextScreen> {
   Widget _signToText(ThemeData theme) {
     return LayoutBuilder(
       builder: (context, c) {
-        final wide = c.maxWidth > c.maxHeight;
+        // Side by side only when the PHONE is turned. Not from the space
+        // left: the keyboard shrinks the height, which switched the layout,
+        // rebuilt the text box, lost its focus and closed the keyboard
+        // again (the user could not type).
+        final wide = MediaQuery.orientationOf(context) == Orientation.landscape;
         final camera = ClipRRect(
           key: _tgCamera,
           borderRadius: BorderRadius.circular(24),
@@ -958,14 +962,30 @@ class _AutoSignCameraState extends State<_AutoSignCamera>
     WidgetsBinding.instance.removeObserver(this);
     final c = _camera;
     _camera = null;
+    final plugin = _handPlugin;
+    _handPlugin = null;
+    _handSub?.cancel();
+    // Shut down in order: stop the frames, let the frame in progress finish,
+    // then release the hand tracker and the camera. Releasing the tracker
+    // while a frame was still being processed blocked the main thread (ANR,
+    // "not responding" when switching to Text -> Sign, where the video then
+    // seemed to crash the app) and kept its memory in use.
     unawaited(() async {
       try {
         if (c != null && c.value.isStreamingImages) await c.stopImageStream();
       } catch (_) {}
-      await c?.dispose();
+      for (var waited = 0; (_handInFlight || _inFlight > 0) && waited < 1500; waited += 50) {
+        await Future<void>.delayed(const Duration(milliseconds: 50));
+      }
+      try {
+        plugin?.dispose();
+      } catch (e) {
+        debugPrint('[Translate] hand tracker release failed: $e');
+      }
+      try {
+        await c?.dispose();
+      } catch (_) {}
     }());
-    _handSub?.cancel();
-    _handPlugin?.dispose();
     _greetings.dispose();
     super.dispose();
   }

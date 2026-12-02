@@ -418,7 +418,11 @@ class _TextToGestureViewState extends State<TextToGestureView> {
     final theme = Theme.of(context);
     return LayoutBuilder(
       builder: (context, c) {
-        final wide = c.maxWidth > c.maxHeight;
+        // Side by side only when the PHONE is turned. Not from the space
+        // left: the keyboard shrinks the height, which switched the layout,
+        // rebuilt the text box, lost its focus and closed the keyboard
+        // again (the user could not type).
+        final wide = MediaQuery.orientationOf(context) == Orientation.landscape;
         final player = ClipRRect(
           borderRadius: BorderRadius.circular(22),
           child: _player(theme),
